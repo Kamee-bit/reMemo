@@ -210,6 +210,7 @@ def main():
             insights_str = "\n".join(f"• {item}" for item in result.key_takeaways)
             tags_str = ", ".join(result.tags)
 
+            # 긴 독서 기록이나 리서치 원문도 잘리지 않도록 45,000자까지 전체 저장
             sheet.append_row([
                 now_str,
                 result.category,
@@ -218,7 +219,7 @@ def main():
                 insights_str,
                 result.source_info,
                 tags_str,
-                raw_text[:2000],
+                raw_text[:45000],
             ])
 
             note.labels.add(done_label)
