@@ -1,0 +1,26 @@
+name: Google Keep AI Auto Organizer
+
+on:
+  schedule:
+    # 매시 정각(UTC 기준)마다 자동 실행 (하루 24회)
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+jobs:
+  sync-notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - env:
+          GOOGLE_CREDS_JSON: ${{ secrets.GOOGLE_CREDS_JSON }}
+        run: echo "$GOOGLE_CREDS_JSON" > credentials.json
+      - env:
+          GKEEP_EMAIL: ${{ secrets.GKEEP_EMAIL }}
+          GKEEP_MASTER_TOKEN: ${{ secrets.GKEEP_MASTER_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+        run: python keep_to_sheets.py
