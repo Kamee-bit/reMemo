@@ -1,0 +1,8 @@
+gkeepapi
+google-genai
+pydantic
+youtube-transcript-api
+gspread
+python-dotenv
+streamlit
+pandas
