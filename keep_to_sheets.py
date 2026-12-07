@@ -1,8 +1,8 @@
+import json
 import os
 import re
 import time
 from datetime import datetime
-from typing import Literal
 
 import gkeepapi
 import gspread
@@ -21,15 +21,15 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 GOOGLE_CREDS_PATH = os.getenv("GOOGLE_CREDS_PATH", "credentials.json")
 
-# 무료 등급 권장 모델
 MODEL_NAME = "gemini-3.5-flash-lite"
 DONE_LABEL_NAME = "정리완료"
+DEFAULT_CATEGORIES = ["독서 기록", "유튜브", "AI 리서치", "일반 메모"]
 
 
 # 2. Gemini 구조화 출력용 JSON 스키마 정의
 class NoteClassification(BaseModel):
-    category: Literal["독서 기록", "유튜브", "AI 리서치", "일반 메모"] = Field(
-        description="메모 내용에 가장 적합한 카테고리"
+    category: str = Field(
+        description="제시된 사용자 카테고리 목록 중 가장 적합한 카테고리 1개"
     )
     title: str = Field(
         description="내용을 한눈에 파악할 수 있는 간결한 제목 (30자 이내)"
@@ -44,7 +44,7 @@ class NoteClassification(BaseModel):
         description="독서 기록이면 '책 제목 / 저자', 유튜브면 '영상 주제 또는 URL', 리서치면 '핵심 키워드/출처'"
     )
     tags: list[str] = Field(
-        description="검색 및 필터링용 핵심 태그 3~5개 (예: #투자, #철학, #LLM)"
+        description="검색 및 필터링용 핵심 해시태그 목록 (반드시 '#'으로 시작, 예: #투자, #반도체)"
     )
 
 
@@ -66,12 +66,80 @@ def extract_youtube_transcript(text: str) -> str | None:
         return None
 
 
-# 4. Gemini API로 메모 분류 및 요약
+# 4. Google Sheets 연결, 헤더 초기화 및 사용자 맞춤 설정 로드
+def init_google_sheets():
+    creds_json_str = os.getenv("GOOGLE_CREDS_JSON")
+    if creds_json_str:
+        gc = gspread.service_account_from_dict(json.loads(creds_json_str))
+    else:
+        gc = gspread.service_account(filename=GOOGLE_CREDS_PATH)
+
+    spreadsheet = gc.open_by_key(SPREADSHEET_ID)
+    sheet = spreadsheet.sheet1
+
+    if not sheet.row_values(1):
+        sheet.append_row([
+            "처리일시",
+            "카테고리",
+            "제목",
+            "핵심 요약",
+            "주요 인사이트",
+            "출처/메타정보",
+            "태그",
+            "원문 메모",
+        ])
+
+    # '설정' 탭에서 사용자 맞춤 카테고리 및 우선 키워드 읽기
+    settings = {
+        "categories": DEFAULT_CATEGORIES,
+        "keywords": [],
+        "tag_count": 6,
+    }
+    try:
+        ws_settings = spreadsheet.worksheet("설정")
+        for row in ws_settings.get_all_records():
+            item = str(row.get("항목", "")).strip()
+            val = str(row.get("값", "")).strip()
+            if item == "카테고리" and val:
+                cats = [c.strip() for c in val.split(",") if c.strip()]
+                if cats:
+                    settings["categories"] = cats
+            elif item == "관심키워드":
+                settings["keywords"] = [k.strip() for k in val.split(",") if k.strip()]
+            elif item == "키워드개수" and val.isdigit():
+                settings["tag_count"] = max(3, min(10, int(val)))
+    except gspread.WorksheetNotFound:
+        pass
+
+    return sheet, settings
+
+
+# 5. Gemini API로 메모 분류 및 요약 (사용자 맞춤 키워드/카테고리 반영)
 def analyze_note_with_gemini(
-    client: genai.Client, title: str, body: str, transcript: str | None
+    client: genai.Client,
+    title: str,
+    body: str,
+    transcript: str | None,
+    settings: dict,
 ) -> NoteClassification:
+    categories_str = ", ".join(settings["categories"])
+    tag_count = settings["tag_count"]
+    custom_keywords = settings["keywords"]
+
+    rules = [
+        f"1. category는 반드시 다음 목록 중 하나만 정확히 선택하세요: [{categories_str}]",
+        f"2. tags는 검색이 잘 되도록 핵심 키워드를 총 {tag_count}개 추출하고, 모든 태그 앞에 '#'을 붙이세요.",
+    ]
+    if custom_keywords:
+        kw_str = ", ".join(custom_keywords)
+        rules.append(
+            f"3. [중요] 사용자가 지정한 우선 관심 키워드 목록: [{kw_str}]. "
+            "메모 내용이나 맥락이 이 키워드들과 조금이라도 연관된다면 반드시 해당 키워드를 '#키워드' 형태로 tags에 우선 포함시키세요."
+        )
+
     prompt_parts = [
-        "다음은 사용자의 개인 메모입니다. 내용을 분석해 지정된 JSON 스키마에 맞춰 한국어로 분류 및 정리하세요.",
+        "다음은 사용자의 개인 메모입니다. 아래 규칙을 지켜 JSON 스키마에 맞춰 한국어로 분류 및 정리하세요.",
+        "\n".join(rules),
         f"- 메모 제목: {title or '(제목 없음)'}",
         f"- 메모 본문:\n{body}",
     ]
@@ -89,26 +157,11 @@ def analyze_note_with_gemini(
             temperature=0.2,
         ),
     )
-    return NoteClassification.model_validate_json(response.text)
+    result = NoteClassification.model_validate_json(response.text)
 
-
-# 5. Google Sheets 연결 및 헤더 초기화
-def init_google_sheet():
-    gc = gspread.service_account(filename=GOOGLE_CREDS_PATH)
-    sheet = gc.open_by_key(SPREADSHEET_ID).sheet1
-
-    if not sheet.row_values(1):
-        sheet.append_row([
-            "처리일시",
-            "카테고리",
-            "제목",
-            "핵심 요약",
-            "주요 인사이트",
-            "출처/메타정보",
-            "태그",
-            "원문 메모",
-        ])
-    return sheet
+    # 태그 앞에 '#'이 빠졌을 경우 보정
+    result.tags = [t if t.startswith("#") else f"#{t}" for t in result.tags]
+    return result
 
 
 # 6. 메인 실행 파이프라인
@@ -121,7 +174,6 @@ def main():
     if not done_label:
         done_label = keep.createLabel(DONE_LABEL_NAME)
 
-    # 휴지통에 없고, 아직 '#정리완료' 라벨이 없는 메모만 필터링
     target_notes = [
         note
         for note in keep.all()
@@ -135,7 +187,10 @@ def main():
     print(f"총 {len(target_notes)}개의 미분류 메모를 발견했습니다.")
 
     gemini_client = genai.Client(api_key=GEMINI_API_KEY)
-    sheet = init_google_sheet()
+    sheet, settings = init_google_sheets()
+    print(f"적용된 카테고리: {settings['categories']}")
+    print(f"적용된 우선 키워드: {settings['keywords']} (메모당 {settings['tag_count']}개 추출)")
+
     processed_count = 0
 
     for idx, note in enumerate(target_notes, start=1):
@@ -148,7 +203,7 @@ def main():
         try:
             transcript = extract_youtube_transcript(raw_text)
             result = analyze_note_with_gemini(
-                gemini_client, note.title, note.text, transcript
+                gemini_client, note.title, note.text, transcript, settings
             )
 
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
